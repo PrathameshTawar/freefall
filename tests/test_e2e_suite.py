@@ -12,7 +12,7 @@ import subprocess
 import sys
 from argparse import Namespace
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -26,6 +26,36 @@ from e2e.vocab import CaseError  # noqa: E402
 from brain_host import as_brain_host  # noqa: E402
 
 CASES = suite.load()
+
+
+def _working_bash() -> bool:
+    """`bash` by name runs a script. On Windows that name can be the WSL
+    launcher in System32, which exits 1 when no distribution is installed
+    and would get Windows paths anyway, so it does not count."""
+    found = shutil.which("bash")
+    if found is None:
+        return False
+    if sys.platform == "win32" and PureWindowsPath(found).parent.name.lower() == "system32":
+        return False
+    try:
+        return subprocess.run(["bash", "-c", "true"], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+needs_bash = pytest.mark.skipif(not _working_bash(), reason="needs a bash that runs scripts")
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="macOS and Linux only")
+def test_a_unix_bash_counts_as_working():
+    # The guard must not skip the bash tests where they are meant to run.
+    assert _working_bash()
+
+
+def test_the_wsl_launcher_does_not_count_as_bash(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shutil, "which", lambda name: r"C:\Windows\System32\bash.exe")
+    assert not _working_bash()
 
 
 @pytest.fixture(autouse=True)
@@ -148,6 +178,7 @@ def test_a_home_path_setting_is_the_test_users_full_path(tmp_path):
     assert vocab.sim_check(w, check)
 
 
+@needs_bash
 def test_print_seed_is_a_shell_script(capsys):
     assert runner.main(["--print-seed"]) == 0
     out = capsys.readouterr().out
@@ -427,7 +458,6 @@ def test_tart_ssh_never_uses_the_host_ssh_setup(tmp_path):
 
 HELPER_DIR = ROOT / "tests" / "e2e_macos" / "helpers"
 VM_MARKER = Path("/etc/freefall-e2e-vm")
-needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 
 
 @needs_bash

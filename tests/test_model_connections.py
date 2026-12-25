@@ -342,6 +342,7 @@ def test_session_warms_nothing_for_stand_ins_local_models_or_missing_keys(monkey
 def test_first_audio_of_a_request_warms_once():
     s = Session.__new__(Session)
     calls = []
+    s.cfg, s.warming = Config(provider="fake:demo", decider="fake"), None  # start_warming: no planner warm-up
     s.warm_connections = lambda: calls.append(1)
     s.audio, s.audio_overflow, s.live = bytearray(), False, None
     s.feed_early = lambda payload: None

@@ -660,6 +660,8 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
     const EM_LIMITTEXT: u32 = 0x00C5;
     /// The test window drops its thread's keyboard focus (`clear_focus`).
     const WM_CLEAR_FOCUS: u32 = 0x8001; // WM_APP + 1
+    /// How many WM_CLEAR_FOCUS the test window has handled.
+    static FOCUS_CLEARED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
@@ -668,6 +670,7 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
                 unsafe {
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(None);
                 }
+                FOCUS_CLEARED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -714,7 +717,9 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
                 WINDOW_EX_STYLE(0),
                 class,
                 w!("Freefall Background Type Test"),
-                WS_POPUP | WS_BORDER | WS_VISIBLE,
+                // Not WS_VISIBLE: CreateWindowExW would show it activated, and
+                // the frame would hold the thread's focus and take the keys.
+                WS_POPUP | WS_BORDER,
                 160,
                 160,
                 420,
@@ -801,10 +806,47 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
     };
     let mut b = win::backends(Some(target), true).unwrap();
 
-    // Even when `main` is not foreground (SW_SHOWNOACTIVATE), typing finds the
-    // single visible writable RichEdit child (skipping hidden, password and
-    // read-only fields), delivers "Hello" without stealing foreground focus,
-    // and verifies arrival.
+    let thread_focus = || {
+        use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId};
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: plain queries on our own test window's thread.
+        unsafe {
+            let thread = GetWindowThreadProcessId(main, None);
+            let _ = GetGUIThreadInfo(thread, &mut gui);
+        }
+        gui.hwndFocus.0 as isize | gui.hwndCaret.0 as isize
+    };
+    // A posted button-down makes a classic Edit take its thread's focus, and
+    // keys then follow that focus as on main. To test what happens when the
+    // app reports no focus (the reported bug), the UI thread drops its focus
+    // after the click's messages (posted after them, so handled after them).
+    // Waits until the window handled it, so the click's own messages (posted
+    // before it) have run too.
+    let clear_focus = || {
+        let seen = FOCUS_CLEARED.load(std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: posts to our own test window.
+        unsafe {
+            let _ = PostMessageW(Some(main), WM_CLEAR_FOCUS, WPARAM(0), LPARAM(0));
+        }
+        let start = std::time::Instant::now();
+        while FOCUS_CLEARED.load(std::sync::atomic::Ordering::SeqCst) == seen || thread_focus() != 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the test window kept its focus"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    // `main` is shown without being activated, and its thread holds no
+    // keyboard focus: the reported bug's state (an app in the background,
+    // Windows reports no focus). Typing finds the single visible writable
+    // RichEdit child (skipping hidden, password and read-only fields),
+    // delivers "Hello" without stealing foreground focus, and verifies arrival.
+    clear_focus();
     b.input
         .post(
             &[PlannedEvent::Unicode { text: "Hello".into() }],
@@ -846,43 +888,42 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
             PlannedEvent::MouseUp { button: Button::Left },
         ]
     };
-    let thread_focus = || {
+    // What the key target sees, for a failure message.
+    let state = |h: HWND| {
         use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId};
+        let (x, y) = center(h);
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        // SAFETY: plain queries on our own test window's thread.
-        unsafe {
-            let thread = GetWindowThreadProcessId(main, None);
-            let _ = GetGUIThreadInfo(thread, &mut gui);
-        }
-        gui.hwndFocus.0 as isize | gui.hwndCaret.0 as isize
-    };
-    // A posted button-down makes a classic Edit take its thread's focus, and
-    // keys then follow that focus as on main. To test what happens when the
-    // app reports no focus (the reported bug), the UI thread drops its focus
-    // after the click's messages (posted after them, so handled after them).
-    let clear_focus = || {
-        // SAFETY: posts to our own test window.
-        unsafe {
-            let _ = PostMessageW(Some(main), WM_CLEAR_FOCUS, WPARAM(0), LPARAM(0));
-        }
-        let start = std::time::Instant::now();
-        while thread_focus() != 0 {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "the test window kept its focus"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // SAFETY: plain queries on our own test windows.
+        let at = unsafe {
+            let _ = GetGUIThreadInfo(GetWindowThreadProcessId(main, None), &mut gui);
+            windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(windows::Win32::Foundation::POINT {
+                x: x as i32,
+                y: y as i32,
+            })
+        };
+        format!(
+            "field {:?} main {:?} rich {:?}; at its center {:?}; focus {:?} caret {:?} active {:?}; fg {:?}",
+            h.0,
+            main.0,
+            rich_rw.0,
+            at.0,
+            gui.hwndFocus.0,
+            gui.hwndCaret.0,
+            gui.hwndActive.0,
+            unsafe { GetForegroundWindow() }.0,
+        )
     };
 
     // Clicking the second writable field routes typing there, leaving rich_rw untouched.
+    let before_click = state(edit_extra);
     b.input
         .post(&click(edit_extra), Mode::Background, Some(target))
         .unwrap();
     clear_focus();
+    let after_click = state(edit_extra);
     b.input
         .post(
             &[PlannedEvent::Unicode { text: "xy".into() }],
@@ -890,7 +931,22 @@ fn background_typing_delivers_to_unfocused_child_controls_and_catches_drops() {
             Some(target),
         )
         .unwrap();
-    assert_eq!(text_of(edit_extra), "xy");
+    let typed = text_of(edit_extra);
+    if typed != "xy" {
+        // Does a classic Edit take WM_CHAR without focus at all?
+        // SAFETY: posts to our own test control.
+        unsafe {
+            let _ = PostMessageW(Some(edit_extra), 0x0102, WPARAM('q' as usize), LPARAM(1));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        panic!(
+            "edit_extra {:?} rich {:?}; before click: {before_click}; after click: {after_click}; \
+             a direct WM_CHAR q gives {:?}",
+            typed,
+            text_of(rich_rw),
+            text_of(edit_extra),
+        );
+    }
     assert_eq!(text_of(rich_rw), "Hello");
     assert_eq!(text_of(edit_ro), "fixed");
 

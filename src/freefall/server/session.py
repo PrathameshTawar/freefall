@@ -586,21 +586,33 @@ class Session:
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
+        # Nothing warms here (start_warming). The app checks the companies
+        # session.created names against the ones the user accepted, and closes
+        # the session when one is new: a model server connection now would
+        # reach that company (its host sees the user's address), and Codex's
+        # app-server reads the user's account when it starts and can contact
+        # OpenAI then (a sign-in refresh, model or config lookups), both
+        # before the app decided.
+
+    def start_warming(self) -> None:
+        """The one entry point of both warm-ups, called only once the client
+        has gone on past session.created, which it does only after accepting
+        the companies it names: on its memory sync (memory.set) and when the
+        user starts to talk (the first audio of a request). Never from
+        session.created, frames or client.state. The planner's own warm-up
+        (warm_provider: Codex's app-server) starts once per session; the model
+        server connections (warm_connections) open with at most one round at
+        a time, again at each request, so a pause past KEEPALIVE_S is covered."""
         if self.warming is None and split_spec(self.cfg.provider)[0] in WARM_VENDORS:
             self.warming = asyncio.create_task(self.warm_provider())
-        # No connection opens here. The app checks the companies session.created
-        # names against the ones the user accepted, and closes the session when
-        # one is new: a connection now would reach that company (its host sees
-        # the user's address) before the app decided.
+        self.warm_connections()
 
     def warm_connections(self) -> None:
         """Open the pooled connections to the planner's and the decider's
         model servers while nothing waits on them, so the first call of a
         task does not pay DNS, TCP and TLS setup on top of the model's own
-        time. Only once the client has gone on past session.created, which it
-        does only after accepting the companies it names: on its memory sync
-        (memory.set) and when the user starts to talk (the first audio of a
-        request). Each is one HEAD of the server's root (providers._http.warm):
+        time. Called only from start_warming, so only once the client has gone
+        on past session.created. Each is one HEAD of the server's root (providers._http.warm):
         no key, no model name, nothing from the screen. Servers on this
         computer and the stand-in routes are left alone. At most one round
         runs at a time."""
@@ -663,7 +675,7 @@ class Session:
                 self.audio_overflow = True
                 return
             if not self.audio:
-                self.warm_connections()  # the first audio of a request: the user is talking
+                self.start_warming()  # the first audio of a request: the user is talking
             self.audio.extend(payload)
             self.feed_early(payload)
             return
@@ -1014,7 +1026,7 @@ class Session:
                     self._history.clear()
                 # The app syncs memory only after it accepted session.created's
                 # companies, and before any request it queued.
-                self.warm_connections()
+                self.start_warming()
             case "answer.insert":
                 await self.insert_answer(d.get("text"))
             case "draw.event":
