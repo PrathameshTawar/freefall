@@ -343,12 +343,10 @@ pub fn run_with_output(
     // for error paths; this one reports what was released).
     let released = c.release_input();
     for r in &c.results {
-        output(format!(
-            "{} ok={} {}",
-            r.cmd_id,
-            r.ok,
-            r.error.as_deref().unwrap_or_default()
-        ));
+        output(format_result(r));
+    }
+    if a.mode == Mode::DryRun && !c.results.is_empty() {
+        output("dry run: nothing was clicked or typed".into());
     }
     for s in &c.said {
         output(format!("say: {s}"));
@@ -369,6 +367,31 @@ pub fn run_with_output(
         output(line);
     }
     outcome
+}
+
+/// Format one command result for terminal output, including any planned
+/// dry-run event summaries without exposing raw typed text.
+pub fn format_result(r: &freefall_protocol::CommandResult) -> String {
+    let mut line = match r.error.as_deref() {
+        Some(err) if !err.is_empty() => format!("{} ok={} {err}", r.cmd_id, r.ok),
+        _ => format!("{} ok={}", r.cmd_id, r.ok),
+    };
+    if let Some(planned) = r
+        .observed
+        .as_ref()
+        .and_then(|v| v.get("planned"))
+        .and_then(|p| p.as_array())
+    {
+        let steps: Vec<&str> = planned
+            .iter()
+            .filter_map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !steps.is_empty() {
+            line.push_str(&format!(" planned=[{}]", steps.join(", ")));
+        }
+    }
+    line
 }
 
 /// Session log lines for the terminal, each with `prefix`. A run whose
@@ -906,5 +929,41 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn format_result_shows_planned_steps_and_errors() {
+        let with_plan = freefall_protocol::CommandResult {
+            cmd_id: "c1".into(),
+            ok: true,
+            at: 1.0,
+            error: None,
+            observed: Some(serde_json::json!({
+                "via": "dry-run",
+                "planned": ["move 10 20", "unicode 3 chars"]
+            })),
+        };
+        assert_eq!(
+            format_result(&with_plan),
+            "c1 ok=true planned=[move 10 20, unicode 3 chars]"
+        );
+
+        let without_plan = freefall_protocol::CommandResult {
+            cmd_id: "c2".into(),
+            ok: true,
+            at: 2.0,
+            error: None,
+            observed: None,
+        };
+        assert_eq!(format_result(&without_plan), "c2 ok=true");
+
+        let with_error = freefall_protocol::CommandResult {
+            cmd_id: "c3".into(),
+            ok: false,
+            at: 3.0,
+            error: Some("stale_target".into()),
+            observed: None,
+        };
+        assert_eq!(format_result(&with_error), "c3 ok=false stale_target");
     }
 }
