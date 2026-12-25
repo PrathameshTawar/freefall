@@ -313,3 +313,33 @@ def test_bench_refuses_an_unknown_client_before_any_run(monkeypatch, tmp_path):
         ]
     )
     assert asyncio.run(bench_live.bench_live(args, Config())) == 2
+
+
+def test_export_json_report_handles_same_file_dir_and_errors(tmp_path, monkeypatch):
+    src_dir = tmp_path / "run"
+    src_dir.mkdir()
+    report = src_dir / "results.json"
+    report.write_text('{"ok": true}', encoding="utf-8")
+
+    # Same file directly and via parent directory -> no-op, content preserved.
+    assert bench_live.export_json_report(report, report) == report.resolve()
+    assert bench_live.export_json_report(report, src_dir) == report.resolve()
+    assert report.read_text(encoding="utf-8") == '{"ok": true}'
+
+    # Distinct directory -> copies into dir/results.json.
+    out_dir = tmp_path / "archive"
+    out_dir.mkdir()
+    copied_dir = bench_live.export_json_report(report, out_dir)
+    assert copied_dir == out_dir / "results.json"
+    assert copied_dir.read_text(encoding="utf-8") == '{"ok": true}'
+
+    # Distinct file path -> copies to that file.
+    custom = tmp_path / "nested" / "custom.json"
+    copied_file = bench_live.export_json_report(report, custom)
+    assert copied_file == custom
+    assert custom.read_text(encoding="utf-8") == '{"ok": true}'
+
+    # Copy failure propagates instead of claiming success.
+    monkeypatch.setattr(bench_live.shutil, "copy", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(OSError, match="disk full"):
+        bench_live.export_json_report(report, tmp_path / "other.json")

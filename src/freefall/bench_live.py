@@ -630,6 +630,22 @@ def _fmt(v, nd=0):
     return f"{v:.{nd}f}" if nd else f"{v:.0f}"
 
 
+def export_json_report(source: Path, destination: str | Path) -> Path:
+    """Copy `source` (`results.json`) to `destination` (file or directory).
+
+    If `destination` resolves to `source` itself (including `dir/results.json`
+    when `destination` is `dir`), return `source` without copying.
+    """
+    src = source.resolve()
+    dest = Path(destination)
+    target = dest / source.name if dest.is_dir() else dest
+    if target.resolve() == src:
+        return src
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(src, target)
+    return target
+
+
 async def bench_live(args, cfg: Config) -> int:
     root = Path(__file__).resolve().parents[2]
     freefall = Path(args.freefall or root / "app/build/freefall-client")
@@ -705,7 +721,7 @@ async def bench_live(args, cfg: Config) -> int:
     )
     print(f"\nraw results: {out}")
     if args.json:
-        shutil.copy(out, args.json)
+        export_json_report(out, args.json)
     if tripped:
         print(f"\nFRAME GUARD TRIPPED: {tripped}. The bench stopped; nothing after that frame reached a model.")
         return 3
