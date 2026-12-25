@@ -105,12 +105,20 @@ class EnergyVAD:
             or len(self._buf) / 2 / self.rate >= self.max_utterance_s
         ):
             out.append(VADEvent("end", bytes(self._buf), self._t))
-            self._active = False
-            self._voiced_samples = 0
-            self._peak_db = -120.0
-            self._buf = bytearray()
-            self._pre = []
+            self._reset_utterance()
         return out
+
+    def _reset_utterance(self) -> None:
+        """Reset per-utterance bookkeeping while keeping persistent config."""
+        self._active = False
+        self._voiced_samples = 0
+        self._silent_samples = 0
+        self._steady_samples = 0
+        self._steady_lo = 0.0
+        self._steady_hi = 0.0
+        self._peak_db = -120.0
+        self._buf = bytearray()
+        self._pre = []
 
     def utterance(self) -> bytes:
         """The open utterance so far (pre-roll included), or b"" between utterances."""
@@ -133,8 +141,8 @@ class EnergyVAD:
             self._steady_samples = samples
 
     def flush(self) -> list[VADEvent]:
+        events: list[VADEvent] = []
         if self._active and self._buf:
-            self._active = False
-            pcm, self._buf = bytes(self._buf), bytearray()
-            return [VADEvent("end", pcm, self._t)]
-        return []
+            events.append(VADEvent("end", bytes(self._buf), self._t))
+        self._reset_utterance()
+        return events
