@@ -16,7 +16,7 @@ import sys
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import AsyncIterator, Callable, Iterable, Protocol, TextIO
+from typing import AsyncIterator, Callable, Iterable, Protocol, Sequence, TextIO
 
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
@@ -738,8 +738,10 @@ class Brain:
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
+        fallback_providers: Sequence[Provider] = (),
     ):
         self.provider = provider
+        self.fallback_providers = list(fallback_providers)
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
         # no done is judged from, a frame that arrived before the hold.
@@ -848,6 +850,7 @@ class Brain:
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
+        self._turn_got_chunk = False
         self._blip_sleep = asyncio.sleep  # the wait before asking a model again after a blip; tests replace it
         # Act or wait (brain/settle.py): who judges whether the screen is
         # ready after each step and for `wait MS` lines. LocalJudge by
@@ -2658,6 +2661,8 @@ class Brain:
         guard = StreamGuard()
         try:
             while (raw_chunk := await self._next_chunk(stream)) is not None:
+                if raw_chunk:
+                    self._turn_got_chunk = True
                 now = self.clock.now()
                 if self.killswitch.stopped or self.interrupted.is_set():
                     stopped = True
@@ -3684,6 +3689,7 @@ class Brain:
         self._retry_zoom = None
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
+        tried_fallbacks: set[int] = set()
         early_waits = 0  # this step was planned again because the screen was not ready
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
@@ -3745,6 +3751,7 @@ class Brain:
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
+            self._turn_got_chunk = False
             # _turn hands these to the model and clears them; a turn planned
             # again after a model blip gets them back.
             feedback_before, images_before = list(self.feedback), list(self.extra_images)
@@ -3836,6 +3843,34 @@ class Brain:
                     turn -= 1  # the same turn again
                     continue
                 wait = blip_delay(exc) if self._model_failed else None
+                if (
+                    wait is not None
+                    and not self._turn_got_chunk
+                    and self._turn_commands == 0
+                    and not self.killswitch.stopped
+                ):
+                    next_fb = next(
+                        (
+                            (idx, fb)
+                            for idx, fb in enumerate(self.fallback_providers)
+                            if idx not in tried_fallbacks and fb is not self.provider
+                        ),
+                        None,
+                    )
+                    if next_fb is not None:
+                        idx, fb = next_fb
+                        tried_fallbacks.add(idx)
+                        old_name = getattr(self.provider, "name", "")
+                        new_name = getattr(fb, "name", "")
+                        self.provider = fb
+                        self.space = coordinate_space(fb, self.cfg.coordinate_space)
+                        detail = error_text(exc, limit=500)
+                        self.print(f"provider {old_name} failed ({detail[:200]}); switching to {new_name}")
+                        self._log("provider_fallback", from_provider=old_name, to_provider=new_name, error=detail)
+                        self.feedback = feedback_before + [f for f in self.feedback if f not in feedback_before]
+                        self.extra_images = images_before + self.extra_images
+                        turn -= 1
+                        continue
                 if wait is not None and not blip_retried and self._turn_commands == 0 and not self.killswitch.stopped:
                     # A model blip (busy, a 5xx, a timeout, a dropped stream)
                     # before any line of this turn went to the dispatcher:
@@ -3869,6 +3904,7 @@ class Brain:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
             reread = blip_retried = False
+            tried_fallbacks.clear()
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"

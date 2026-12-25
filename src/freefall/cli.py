@@ -109,6 +109,9 @@ def _config_from_args(args) -> Config:
         raise SystemExit(str(exc)) from None
     if getattr(args, "exclude_app", None):
         cfg.exclude_bundle_ids = list(cfg.exclude_bundle_ids) + list(args.exclude_app)
+    if getattr(args, "fallback", None):
+        items = [s.strip() for raw in args.fallback for s in raw.split(",") if s.strip()]
+        cfg.fallback = items
     _apply_key_envs(cfg, getattr(args, "key_env", None))
     return cfg
 
@@ -976,6 +979,14 @@ async def _run_async(args, cfg: Config) -> int:
     out(f"freefall {__version__} | mode={mode} | session {tele.session_id}")
 
     provider = get_provider(cfg.provider, cfg)
+    fallback_providers = []
+    for fb_spec in getattr(cfg, "fallback", ()):
+        if not fb_spec or fb_spec == cfg.provider:
+            continue
+        if not _vendor_has_key(cfg, fb_spec):
+            out(f"fallback {fb_spec}: key missing, skipping")
+            continue
+        fallback_providers.append(get_provider(fb_spec, cfg))
     for note in cfg.kept_local:
         out(f"note: {note}")
     decider_spec = cfg.decider
@@ -1053,6 +1064,7 @@ async def _run_async(args, cfg: Config) -> int:
         # does count (carry_sends in run_one below).
         return Brain(
             provider=provider,
+            fallback_providers=fallback_providers,
             decider=decider,
             ring=ring,
             executor=executor,
@@ -1619,6 +1631,11 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="run the agent loop")
     common(r)
     r.add_argument("--provider", help="vendor:model, e.g. openrouter:anthropic/claude-haiku-5.5")
+    r.add_argument(
+        "--fallback",
+        action="append",
+        help="backup provider spec(s) on transient errors (repeatable or comma-separated)",
+    )
     r.add_argument(
         "--decider",
         help="local | openai:gpt-6-luna | gemini-decision[:gemini-decision-2] | structured:<provider> | jev | nemotron",
