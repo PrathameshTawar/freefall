@@ -261,6 +261,7 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    ax_only: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -297,7 +298,13 @@ def system_prompt(
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)
     el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
-    return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
+    ax_note = (
+        "\nThis turn has no screenshot. Act using element ids (press #N, type #N \"...\", focus #N), "
+        "or write NEED_VISION on its own line if you need to see the screen."
+        if ax_only
+        else ""
+    )
+    return prompt + el + (POINT_PROMPT if pointer else "") + seen + ax_note + _language_hint(language)
 
 
 def build_context(

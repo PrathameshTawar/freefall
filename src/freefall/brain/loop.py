@@ -287,6 +287,7 @@ class BrainConfig:
     max_seconds: float = 120.0
     max_tokens: int = 600
     frames_per_turn: int = 1
+    ax_fast_path: bool = False
     app_response_timeout_s: float = 1.5
     dry_run: bool = True
     verify_done: bool = True
@@ -740,6 +741,7 @@ class Brain:
         frame_ready: Callable[[Frame], bool] | None = None,
     ):
         self.provider = provider
+        self._need_vision = False
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
         # no done is judged from, a frame that arrived before the hold.
@@ -2528,7 +2530,15 @@ class Brain:
             **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
-        images = list(frames) + self.extra_images
+        ax_only = bool(
+            getattr(self.cfg, "ax_fast_path", False)
+            and table
+            and len(table) > 0
+            and not self.extra_images
+            and not self._need_vision
+            and not self.cfg.guide
+        )
+        images = [] if ax_only else list(frames) + self.extra_images
         self.extra_images = []
         prompt = system_prompt(
             self.space,
@@ -2540,6 +2550,7 @@ class Brain:
             app_client=self.cfg.app_client,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
+            ax_only=ax_only,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
@@ -2737,6 +2748,11 @@ class Brain:
                     await aclose()
                 except Exception:
                     pass
+        if ax_only and n_cmds == 0 and any(line.strip().upper() == "NEED_VISION" for line in "".join(text_parts).splitlines()):
+            self._need_vision = True
+            self._log("ax_fast_path_vision_fallback", turn=turn)
+            return 0, False
+        self._need_vision = bool(ax_only and rejected)
         pt = getattr(self.provider, "timing", None)
         ttft = None
         if pt is not None and pt.first_token_at is not None:
@@ -3869,6 +3885,9 @@ class Brain:
                     result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
                 break
             reread = blip_retried = False
+            if self._need_vision and n == 0 and not stopped and not self.killswitch.stopped:
+                turn -= 1
+                continue
             result.commands += n
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
